@@ -15,18 +15,28 @@ grids A, B and M are built from, varied within these ranges (decided Nov 17, 202
   loads           bus 7 and bus 8 loads at grid A's values x U(0.8, 1.2); one more load of U(0.2, 3.0) pu
                   (20 to 300 MW) at bus 9 or 10
   dispatch        the unit at U(0.45, 0.7) of its 900 MVA rating; the other two non-slack generators at grid A's
-                  dispatch x U(0.85, 1.15); the unit's voltage schedule U(0.99, 1.02), the generators' 1.00 pu as in
-                  grid A; a draw whose slack generator would land outside 250 to 800 MW is drawn again
+                  dispatch x U(0.85, 1.15), never below 380 MW; the unit's voltage schedule U(0.99, 1.02), the
+                  generators' 1.00 pu as in grid A; a draw whose slack generator would land outside 400 to 800 MW is
+                  drawn again. Every synchronous machine's governor (TGOV1) has a lower valve limit of 0.4 pu on its
+                  900 MVA base, 360 MW: below it the case does not initialize
   events          which load steps, which circuit trips (only from a corridor with two or more in service), where
-                  the fault is (buses 5 to 10), and which generator trips: never the unit's slot, and one small
-                  enough that the unit's share of it keeps the unit under 90% of its rating (unit P + 0.45 x
-                  tripped P <= 810 MW; on grid A the unit picked up about 35% of the 400 MW trip). With the unit in
-                  generator 2's slot, generator 3 or 4 is re-dispatched to 350 to 500 MW to be the one that trips
+                  the fault is (buses 5 to 10), and which generator trips: never the unit's slot, and one at 380 to
+                  440 MW (grid A tripped 400 MW), so the unit's share of it keeps the unit under 90% of its rating
+                  (unit P + 0.45 x tripped P <= 810 MW). With the unit in generator 2's slot, generator 3 or 4 is
+                  re-dispatched into that range to be the one that trips
+  staged steps    X's voltage-reference steps are 1% (grid A used 2% and 1.5%); Y's are 1 to 2%
 
 Sampler v1 (Nov 17) drew every generator's voltage schedule independently in U(0.99, 1.03), the unit up to 0.8 of its
 rating, up to two corridors out and any generator trip. 23 of its first 25 draws were thrown out: the unit's Q
 limiter bound in 37 runs (mismatched schedules left it carrying 200 to 400 Mvar before any event), its P limiter in
 8 (700 MW trips), and 27 simulations failed. v2 is the fix.
+
+Sampler v2 kept 5 of 17 draws. Five of its failures were operating points that do not initialize: a synchronous
+machine dispatched under its governor's 360 MW minimum (op2's re-dispatch, a low generator 2 draw, or a 350 MW trip
+machine), which ANDES reports as exit code 1 after a run that reaches the end. Four were the unit's Q limiter in a
+generator trip or a 2% voltage step: REGF1's Q-V droop is stiff (about 25 pu of Q per pu of V on its base), so a few
+percent of voltage sag drives it to 900 Mvar. v3 keeps every machine at 380 MW or more, trips 380 to 440 MW and
+steps the setpoint 1% on X (option B of Nov 18: the limiter rule stays on every run).
 
 A draw is a pure function of (device, seed). build_grid_pool.py simulates it, throws out draws where the power flow
 or a simulation fails or a limiter binds, and keeps the rest. The unit's parameters are the ones in its training
@@ -54,11 +64,12 @@ DEVICE_RATING_PU = 9.0                                 # 900 MVA on the 100 MVA 
 DEVICE_SHARE_RANGE = (0.45, 0.7)
 OTHER_DISPATCH_FACTOR, LOAD_FACTOR, EXTRA_LOAD_PU = (0.85, 1.15), (0.8, 1.2), (0.2, 3.0)
 VOLTAGE_SCHEDULE = (0.99, 1.02)                    # the unit's; the generators stay at 1.00 pu
-TRIP_SHARE, TRIP_HEADROOM_PU, SMALL_TRIP_PU = 0.45, 8.1, (3.5, 5.0)
-SLACK_RANGE_PU, ESTIMATED_LOSSES_PU = (2.5, 8.0), 0.4
+TRIP_SHARE, TRIP_HEADROOM_PU, SMALL_TRIP_PU = 0.45, 8.1, (3.8, 4.4)
+MIN_MACHINE_PU = 3.8                               # governor VMIN 0.4 x 900 MVA = 3.6 pu, plus a margin
+SLACK_RANGE_PU, ESTIMATED_LOSSES_PU = (4.0, 8.0), 0.4
 TRAINING_GRID_OF_DEVICE = {"REGF1": "A", "REGF2": "A2"}
 FAULT_BUSES = (5, 6, 7, 8, 9, 10)
-SAMPLER_VERSION = 2                                    # bump when a change would make a seed give a different grid
+SAMPLER_VERSION = 3                                    # bump when a change would make a seed give a different grid
 
 
 def device_under_test(device):
@@ -97,10 +108,11 @@ def _sample_operating_point(rng, slot, extra_load, lines_out, trip=None):
         for machine in DEVICE_SLOTS:
             if machine == slot:
                 p0 = rng.uniform(*DEVICE_SHARE_RANGE) * DEVICE_RATING_PU
-            elif machine == trip and BASE_DISPATCH[machine] > SMALL_TRIP_PU[1]:
+            elif machine == trip:
                 p0 = rng.uniform(*SMALL_TRIP_PU)
             else:
-                p0 = BASE_DISPATCH[machine] * rng.uniform(*OTHER_DISPATCH_FACTOR)
+                low, high = (BASE_DISPATCH[machine] * factor for factor in OTHER_DISPATCH_FACTOR)
+                p0 = rng.uniform(max(low, MIN_MACHINE_PU), high)
             v0 = rng.uniform(*VOLTAGE_SCHEDULE) if machine == slot else 1.0
             pv[str(machine)] = {"p0": round(float(p0), 4), "v0": round(float(v0), 4)}
         if trip is not None and pv[str(slot)]["p0"] + TRIP_SHARE * pv[str(trip)]["p0"] > TRIP_HEADROOM_PU:
@@ -178,10 +190,17 @@ def sample_pair(device, seed):
     trip = 2 if slot != 2 else int(rng.choice([3, 4]))
     op1 = _sample_operating_point(rng, slot, extra_load, lines_out, trip=trip)
     op2 = copy.deepcopy(op1)
-    old_p, new_p = op1["pv"][str(slot)]["p0"], round(float(rng.uniform(*DEVICE_SHARE_RANGE) * DEVICE_RATING_PU), 4)
+    old_p = op1["pv"][str(slot)]["p0"]
     balancing = int(rng.choice([machine for machine in DEVICE_SLOTS if machine != slot]))
-    op2["pv"][str(slot)]["p0"] = new_p
-    op2["pv"][str(balancing)]["p0"] = round(float(np.clip(op1["pv"][str(balancing)]["p0"] + old_p - new_p, 1.0, 8.5)), 4)
+    for _ in range(1000):
+        new_p = round(float(rng.uniform(*DEVICE_SHARE_RANGE) * DEVICE_RATING_PU), 4)
+        op2["pv"][str(slot)]["p0"] = new_p
+        op2["pv"][str(balancing)]["p0"] = round(float(np.clip(op1["pv"][str(balancing)]["p0"] + old_p - new_p,
+                                                              MIN_MACHINE_PU, 8.5)), 4)
+        if SLACK_RANGE_PU[0] <= slack_estimate(op2) <= SLACK_RANGE_PU[1]:
+            break
+    else:
+        raise RuntimeError("no op2 re-dispatch within the slack range in 1000 tries")
     op2["pv"][str(slot)]["v0"] = round(min(op1["pv"][str(slot)]["v0"] + 0.01, 1.03), 4)
     op3 = copy.deepcopy(op1)
     op3["lines_out"] = sorted(lines_out + [str(rng.choice(trippable_circuits(lines_out)))])
@@ -192,7 +211,7 @@ def sample_pair(device, seed):
         "X_amb_op1": {"split": "train", "op": "op1", "tf": 60.0, "events": [_ambient(rng, loads, 0.01, 60.0)]},
         "X_amb_op2": {"split": "train", "op": "op2", "tf": 60.0, "events": [_ambient(rng, loads, 0.01, 60.0)]},
         "X_vref_op1": {"split": "train", "op": "op1", "tf": 60.0, "events": [_ambient(rng, loads, 0.003, 60.0)]
-                       + _vref_steps((5.0, 20.0, 35.0, 50.0), (0.02, -0.02, -0.02, 0.02))},
+                       + _vref_steps((5.0, 20.0, 35.0, 50.0), (0.01, -0.01, -0.01, 0.01))},
         "X_vref_op3": {"split": "train", "op": "op3", "tf": 45.0, "events": [_ambient(rng, loads, 0.003, 45.0)]
                        + _vref_steps((5.0, 15.0, 25.0, 35.0), (0.01, -0.01, -0.01, 0.01))},
         "X_gentrip_op1": {"split": "train", "op": "op1", "tf": 40.0, "events": [
@@ -208,10 +227,10 @@ def sample_pair(device, seed):
         "X_val_load_op1": {"split": "val", "op": "op1", "tf": 30.0, "events": [
             _ambient(rng, loads, 0.003, 30.0), _load_step(rng, loads, 5.0, up_or_down)]},
         "X_val_vref_op2": {"split": "val", "op": "op2", "tf": 30.0, "events": [_ambient(rng, loads, 0.003, 30.0)]
-                           + _vref_steps((5.0, 20.0), (0.015, -0.015))},
+                           + _vref_steps((5.0, 20.0), (0.01, -0.01))},
         "X_test_line_op1": {"split": "holdout", "op": "op1", "tf": 20.0, "events": [
             {"kind": "line_trip", "t": 2.0, "line": str(rng.choice(trippable_circuits(lines_out)))}]},
-        "X_test_vref_op1": {"split": "holdout", "op": "op1", "tf": 20.0, "events": _vref_steps((2.0, 12.0), (-0.015, 0.015))},
+        "X_test_vref_op1": {"split": "holdout", "op": "op1", "tf": 20.0, "events": _vref_steps((2.0, 12.0), (-0.01, 0.01))},
     }
     x_case = _case(f"grid_X_{tag}", f"random training grid {tag} (sampler v{SAMPLER_VERSION}): unit in generator "
                    f"{slot}'s slot", slot, extra_load, {"op1": op1, "op2": op2, "op3": op3}, runs)
@@ -230,7 +249,7 @@ def sample_pair(device, seed):
     y_lines_out = sorted(y_out.values())
     op_y = _sample_operating_point(rng, y_slot, y_extra, y_lines_out)
     y_loads = sorted(op_y["pq"])
-    amount = float(rng.uniform(0.015, 0.025)) * (1 if rng.random() < 0.5 else -1)
+    amount = float(rng.uniform(0.01, 0.02)) * (1 if rng.random() < 0.5 else -1)
     y_runs = {
         "Y_vref": {"split": "holdout", "op": "opY", "tf": 25.0, "events": _vref_steps((2.0, 14.0), (round(amount, 4), -round(amount, 4)))},
         "Y_load": {"split": "holdout", "op": "opY", "tf": 25.0,
