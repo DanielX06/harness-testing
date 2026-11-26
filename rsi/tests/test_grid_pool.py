@@ -73,7 +73,7 @@ check(labels["device_slot"] == x_spec["case"]["device"]["syn"] and "g1" not in l
       "the diagram labels every generator but the unit's slot")
 
 # 2. a fake pool: two draws per device whose configs point at real grids (only case.json files are read here)
-work = tempfile.mkdtemp(prefix="grid_pool_test_")
+work = os.path.realpath(tempfile.mkdtemp(prefix="grid_pool_test_"))  # macOS: /var is a link to /private/var
 try:
     manifest = {"draws": {}}
     for device, training, scoring in (("REGF1", "grid_A", "grid_B"), ("REGF2", "grid_A2", "grid_B2")):

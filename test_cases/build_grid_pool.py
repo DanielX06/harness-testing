@@ -192,7 +192,7 @@ def scorer_config(device, pair_dir):
                        "test_cases/build_grid_pool.py; paths are relative to this file.",
               "grids": [{"name": "grid_Y", "role": "selection", "format": "kundur_family_v1", "path": "Y"},
                         {"name": monitor["name"], "role": "monitor", "format": monitor["format"],
-                         "path": os.path.relpath(monitor_path, pair_dir)},
+                         "path": os.path.relpath(monitor_path, pair_dir.resolve())},
                         {"name": "grid_X", "role": "train_holdout", "format": "kundur_family_v1", "path": "X"}]}
     config.update({key: value for key, value in base.items() if key not in ("_note", "grids")})
     return config
