@@ -38,8 +38,19 @@ generator trip or a 2% voltage step: REGF1's Q-V droop is stiff (about 25 pu of 
 percent of voltage sag drives it to 900 Mvar. v3 keeps every machine at 380 MW or more, trips 380 to 440 MW and
 steps the setpoint 1% on X (option B of Nov 18: the limiter rule stays on every run).
 
-A draw is a pure function of (device, seed). build_grid_pool.py simulates it, throws out draws where the power flow
-or a simulation fails or a limiter binds, and keeps the rest. The unit's parameters are the ones in its training
+Sampler v3 kept 5 of 9 REGF1 draws, all with the unit in generator 4's slot. Three of the four it threw out
+(generator 2's and 3's slots) were small-signal unstable: a 0.9 to 1 Hz mode driven by the unit's Q-V loop grew from
+the first 1% setpoint step until the Q limiter bound and the simulation collapsed, the same at a 1 ms and a 0.25 ms
+step (analyses/pool_failures/, Nov 21). This is the 0.93 Hz mode grid M had at a damping ratio of 0.009 before it
+was retuned. A draw that failed took its slot with it, so the slots with less damping were losing their share.
+
+v4 (Nov 24): the slot of X is fixed by the seed (generator 2, 3, 4 for seed mod 3 = 0, 1, 2), and a draw has an
+attempt number: build_grid_pool.py screens every operating point of X and Y with an eigenvalue analysis and, if any
+is unstable or has a mode below the damping threshold, draws the same seed again with the next attempt (same slot,
+new network, dispatch and events). Only screened draws are simulated.
+
+A draw is a pure function of (device, seed, attempt). build_grid_pool.py screens it, simulates it, throws out draws
+where the power flow or a simulation fails or a limiter binds, and keeps the rest. The unit's parameters are the ones in its training
 grid's spec (grid A for REGF1, A2 for REGF2), so only the network around it changes.
 """
 import argparse
@@ -69,7 +80,7 @@ MIN_MACHINE_PU = 3.8                               # governor VMIN 0.4 x 900 MVA
 SLACK_RANGE_PU, ESTIMATED_LOSSES_PU = (4.0, 8.0), 0.4
 TRAINING_GRID_OF_DEVICE = {"REGF1": "A", "REGF2": "A2"}
 FAULT_BUSES = (5, 6, 7, 8, 9, 10)
-SAMPLER_VERSION = 3                                    # bump when a change would make a seed give a different grid
+SAMPLER_VERSION = 4                                    # bump when a change would make a seed give a different grid
 
 
 def device_under_test(device):
@@ -79,9 +90,14 @@ def device_under_test(device):
 
 
 # ---- the network and its operating point --------------------------------------------------------------------------
-def _sample_network(rng):
-    """(device slot, extra load (idx, bus), {corridor: circuit out})."""
-    slot = int(rng.choice(DEVICE_SLOTS))
+def slot_of_seed(seed):
+    """The training grid's unit slot of a seed: generators 2, 3, 4 in turn, so every slot keeps its share."""
+    return DEVICE_SLOTS[int(seed) % len(DEVICE_SLOTS)]
+
+
+def _sample_network(rng, slot=None):
+    """(device slot, extra load (idx, bus), {corridor: circuit out}). slot None: drawn."""
+    slot = int(rng.choice(DEVICE_SLOTS)) if slot is None else int(slot)
     bus = int(rng.choice(sorted(EXTRA_LOAD_AT_BUS)))
     out = {}
     for corridor, circuits in CORRIDORS.items():
@@ -178,14 +194,15 @@ def _describe_point(point, slot, extra_bus):
             f"Other generators: {others}; the generator at bus 1 balances. Loads: {loads}. Network: {outages}.")
 
 
-def sample_pair(device, seed):
-    """(X spec, Y spec, summary) of draw (device, seed): two grid specs in grid_specs/ format."""
-    rng = np.random.default_rng([SAMPLER_VERSION, list(TRAINING_GRID_OF_DEVICE).index(device), int(seed)])
+def sample_pair(device, seed, attempt=0):
+    """(X spec, Y spec, summary) of draw (device, seed, attempt): two grid specs in grid_specs/ format. X's slot is
+    the seed's (slot_of_seed); a later attempt redraws everything else."""
+    rng = np.random.default_rng([SAMPLER_VERSION, list(TRAINING_GRID_OF_DEVICE).index(device), int(seed), int(attempt)])
     unit = device_under_test(device)
     tag = f"{device.lower()}_{int(seed):04d}"
 
     # X: the training grid, three operating points like grid A's
-    slot, extra_load, out = _sample_network(rng)
+    slot, extra_load, out = _sample_network(rng, slot_of_seed(seed))
     lines_out = sorted(out.values())
     trip = 2 if slot != 2 else int(rng.choice([3, 4]))
     op1 = _sample_operating_point(rng, slot, extra_load, lines_out, trip=trip)
@@ -242,7 +259,7 @@ def sample_pair(device, seed):
     x_spec = {"purpose": f"Random training grid of draw {tag}: what the solver identifies the unit from.",
               "case": x_case, "device_under_test": unit, "operating_conditions_log": log,
               "design_notes": [f"Drawn by test_cases/sample_random_grids.py, sampler v{SAMPLER_VERSION}, device "
-                               f"{device}, seed {seed}."]}
+                               f"{device}, seed {seed}, attempt {attempt}."]}
 
     # Y: the scoring grid, an independent draw with one operating point like grid B's
     y_slot, y_extra, y_out = _sample_network(rng)
@@ -262,9 +279,9 @@ def sample_pair(device, seed):
     y_spec = {"purpose": f"Random scoring grid of draw {tag}: held-out runs only, never shown to the solver or the updater.",
               "case": y_case, "device_under_test": unit,
               "design_notes": [f"Drawn by test_cases/sample_random_grids.py, sampler v{SAMPLER_VERSION}, device "
-                               f"{device}, seed {seed}."]}
+                               f"{device}, seed {seed}, attempt {attempt}."]}
 
-    summary = {"device": device, "seed": int(seed), "sampler_version": SAMPLER_VERSION,
+    summary = {"device": device, "seed": int(seed), "attempt": int(attempt), "sampler_version": SAMPLER_VERSION,
                "X": {"slot": slot, "lines_out": lines_out, "extra_load_bus": extra_load[1],
                      "unit_MW": round(op1["pv"][str(slot)]["p0"] * 100), "slack_estimate_MW": round(slack_estimate(op1) * 100)},
                "Y": {"slot": y_slot, "lines_out": y_lines_out, "extra_load_bus": y_extra[1],
@@ -300,8 +317,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--device", default="REGF1", choices=sorted(TRAINING_GRID_OF_DEVICE))
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--attempt", type=int, default=0)
     options = parser.parse_args()
-    x_spec, y_spec, summary = sample_pair(options.device, options.seed)
+    x_spec, y_spec, summary = sample_pair(options.device, options.seed, options.attempt)
     print(json.dumps({"summary": summary, "X": x_spec, "Y": y_spec}, indent=1))
 
 

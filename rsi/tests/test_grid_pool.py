@@ -59,6 +59,13 @@ for device in ("REGF1", "REGF2"):
             problems.append(f"{device} {seed}: a hidden name in the operator's log")
 check(not problems, f"300 draws stay in range, keep every corridor connected and never trip the unit ({problems[:2]})")
 check(slots == {2, 3, 4}, "the unit lands in generator 2's, 3's and 4's slots")
+check(all(S.sample_pair(device, seed)[2]["X"]["slot"] == S.slot_of_seed(seed) == (2, 3, 4)[seed % 3]
+          for device in ("REGF1", "REGF2") for seed in range(12)), "the seed sets the training grid's slot (v4)")
+retry = S.sample_pair("REGF1", 7, 1)
+check(retry[2]["X"]["slot"] == S.sample_pair("REGF1", 7)[2]["X"]["slot"] and retry[2]["attempt"] == 1
+      and json.dumps(retry[0]["case"]["operating_points"]) != json.dumps(S.sample_pair("REGF1", 7)[0]["case"]["operating_points"])
+      and json.dumps(retry) == json.dumps(S.sample_pair("REGF1", 7, 1)),
+      "a later attempt keeps the slot, redraws the rest, and is itself reproducible")
 x_spec = S.sample_pair("REGF2", 5)[0]
 labels = S.diagram_labels(x_spec)
 check(labels["device_slot"] == x_spec["case"]["device"]["syn"] and "g1" not in labels
